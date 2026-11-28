@@ -66,6 +66,13 @@ enum FailureClassifier {
         let text = output.lowercased()
         let lines = output.components(separatedBy: .newlines)
 
+        for stage in ["IPA 签名", "IPA 导出"] {
+            let prefix = stage + "失败："
+            if let line = lines.first(where: { $0.hasPrefix(prefix) }) {
+                return BuildErrorSummary(location: stage, reason: String(line.dropFirst(prefix.count)))
+            }
+        }
+
         // Legacy logs remain in config.json after source synchronization was
         // removed. The log UI still diagnoses their stored output on demand.
         if let failure = lines.first(where: { $0.contains("源码版本检查失败：") }) {

@@ -19,7 +19,7 @@ enum ProjectPlatform: String, Codable, Equatable, Sendable, CaseIterable {
 struct iOSProject: Identifiable, Codable, Equatable, Hashable, Sendable {
     var id = UUID()
     var name: String = ""
-    /// Path to .xcodeproj or .xcworkspace
+    /// Path to .xcodeproj, .xcworkspace, or .ipa
     var projectPath: String = ""
     var scheme: String = ""
     var configuration: String = "Debug"
@@ -34,6 +34,12 @@ struct iOSProject: Identifiable, Codable, Equatable, Hashable, Sendable {
     var lastBuildDate: Date?
     /// Last build status (drives card color)
     var lastBuildStatus: BuildStatus?
+    /// Explicit profiles for IPA signing. Nil searches the local Xcode stores.
+    var ipaProfilePaths: [String]? = nil
+
+    var isIPA: Bool {
+        URL(fileURLWithPath: projectPath).pathExtension.lowercased() == "ipa"
+    }
 
     var isWorkspace: Bool {
         projectPath.hasSuffix(".xcworkspace")
@@ -318,7 +324,7 @@ struct PersistedState: Codable, Sendable {
 extension iOSProject {
     private enum CodingKeys: String, CodingKey {
         case id, name, projectPath, scheme, configuration, platform, teamID
-        case deviceUDIDs, isEnabled, lastBuildDate, lastBuildStatus
+        case deviceUDIDs, isEnabled, lastBuildDate, lastBuildStatus, ipaProfilePaths
     }
 
     init(from decoder: Decoder) throws {
@@ -334,6 +340,7 @@ extension iOSProject {
         isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         lastBuildDate = try c.decodeIfPresent(Date.self, forKey: .lastBuildDate)
         lastBuildStatus = try c.decodeIfPresent(BuildStatus.self, forKey: .lastBuildStatus)
+        ipaProfilePaths = try c.decodeIfPresent([String].self, forKey: .ipaProfilePaths)
     }
 }
 

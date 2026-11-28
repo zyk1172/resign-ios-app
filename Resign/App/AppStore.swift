@@ -140,7 +140,9 @@ final class AppStore {
         projects.append(newProject)
         save()
 
-        Task { await discoverSchemes(for: [newProject.id]) }
+        if !newProject.isIPA {
+            Task { await discoverSchemes(for: [newProject.id]) }
+        }
     }
 
     func removeProject(_ project: iOSProject) {
@@ -173,7 +175,10 @@ final class AppStore {
         save()
         showToast(.success, "已添加 \(newPaths.count) 个项目")
 
-        Task { await discoverSchemes(for: newProjects.map(\.id)) }
+        let xcodeProjects = newProjects.filter { !$0.isIPA }
+        if !xcodeProjects.isEmpty {
+            Task { await discoverSchemes(for: xcodeProjects.map(\.id)) }
+        }
     }
 
     /// Scheme discovery with a concurrency limit (max 3 xcodebuild at a time),
@@ -264,10 +269,10 @@ final class AppStore {
         }
     }
 
-    func startBuildSingle(_ project: iOSProject, toDevice udid: String? = nil) {
+    func startBuildSingle(_ project: iOSProject, toDevice udid: String? = nil, ipaExportURL: URL? = nil) {
         guard activeBuildTask == nil else { return }
         activeBuildTask = Task { [weak self] in
-            await self?.buildSingle(project, deviceOverride: udid.map { [$0] })
+            await self?.buildSingle(project, deviceOverride: udid.map { [$0] }, ipaExportURL: ipaExportURL)
             self?.activeBuildTask = nil
         }
     }
@@ -331,7 +336,7 @@ final class AppStore {
         }
     }
 
-    private func buildSingle(_ project: iOSProject, deviceOverride: [String]? = nil) async {
+    private func buildSingle(_ project: iOSProject, deviceOverride: [String]?, ipaExportURL: URL?) async {
         guard !isBuilding else { return }
         isBuilding = true
         let activity = beginPreventSleepActivityIfNeeded()
@@ -341,18 +346,24 @@ final class AppStore {
             save()
         }
 
-        statusMessage = "正在刷新设备…"
-        await refreshDevices()
-        let result = await performBuild(of: project, source: .manual, deviceOverride: deviceOverride)
+        if ipaExportURL == nil {
+            statusMessage = "正在刷新设备…"
+            await refreshDevices()
+        }
+        let result = await performBuild(of: project, source: .manual, deviceOverride: deviceOverride, ipaExportURL: ipaExportURL)
         if result.cancelled {
             statusMessage = "任务已取消"
+        } else if ipaExportURL != nil {
+            statusMessage = result.success ? "\(project.name) 已导出签名 IPA" : "\(project.name) 导出失败，请查看日志"
+            showToast(result.success ? .success : .error, statusMessage)
         } else if result.isPartialSuccess {
             statusMessage = "\(project.name) \(result.completionSummary)"
         } else if let udid = deviceOverride?.first,
                   let deviceName = devices.first(where: { $0.udid == udid })?.name {
             statusMessage = result.success ? "\(project.name) 已推送到 \(deviceName)" : "\(project.name) 推送到 \(deviceName) 失败"
         } else {
-            statusMessage = result.success ? "\(project.name) 构建成功" : "\(project.name) 构建失败"
+            let action = project.isIPA ? "签名安装" : "构建"
+            statusMessage = "\(project.name) \(action)\(result.success ? "成功" : "失败")"
         }
     }
 
@@ -371,19 +382,22 @@ final class AppStore {
     private func performBuild(
         of project: iOSProject,
         source: ExecutionSource,
-        deviceOverride: [String]? = nil
+        deviceOverride: [String]? = nil,
+        ipaExportURL: URL? = nil
     ) async -> BuildResult {
         let startedAt = Date()
-        if let udid = deviceOverride?.first,
+        if ipaExportURL != nil {
+            statusMessage = "正在签名并导出 \(project.name)"
+        } else if let udid = deviceOverride?.first,
            let deviceName = devices.first(where: { $0.udid == udid })?.name {
             statusMessage = "正在构建：\(project.name) → \(deviceName)"
         } else {
-            statusMessage = "正在构建：\(project.name)"
+            statusMessage = project.isIPA ? "正在签名：\(project.name)" : "正在构建：\(project.name)"
         }
 
         let request = BuildRequest(
             project: project, settings: settings,
-            source: source, deviceOverride: deviceOverride
+            source: source, deviceOverride: deviceOverride, ipaExportURL: ipaExportURL
         )
         let progressID = UUID()
         activeProgressID = progressID
@@ -406,7 +420,8 @@ final class AppStore {
                 source: source,
                 startedAt: startedAt,
                 durationSeconds: duration,
-                deviceNames: Dictionary(uniqueKeysWithValues: devices.map { ($0.udid, $0.name) })
+                deviceNames: Dictionary(uniqueKeysWithValues: devices.map { ($0.udid, $0.name) }),
+                recordsInstallState: ipaExportURL == nil
             ),
             to: &state
         ) { raw, date in

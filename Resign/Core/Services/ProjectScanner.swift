@@ -1,6 +1,6 @@
 import Foundation
 
-/// Filesystem scanning for Xcode projects.
+/// Filesystem scanning for Xcode projects and IPA archives.
 enum ProjectScanner {
     static let skippedDirectories: Set<String> = [
         "Pods", "DerivedData", "Carthage", "build", ".build", "node_modules", ".git", "fastlane", ".swiftpm"
@@ -27,8 +27,10 @@ enum ProjectScanner {
                 results.append(url)
                 enumerator.skipDescendants()
             } else {
-                let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                if isDirectory && skippedDirectories.contains(name) {
+                let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+                if url.pathExtension.lowercased() == "ipa", values?.isRegularFile == true {
+                    results.append(url)
+                } else if values?.isDirectory == true && skippedDirectories.contains(name) {
                     enumerator.skipDescendants()
                 }
             }

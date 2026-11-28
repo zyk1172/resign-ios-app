@@ -46,6 +46,21 @@ final class ExecutionRecorderTests: XCTestCase {
         XCTAssertEqual(state.projects.first?.lastBuildStatus, .success)
     }
 
+    func testIPAExportLogsSuccessWithoutAdvancingInstallSchedule() {
+        apply(BuildResult(success: true, output: "Installed"))
+        let previousState = state.executionStates
+        ExecutionRecorder.apply(.init(
+            projectID: projectID, projectName: "Demo",
+            result: BuildResult(success: true, output: "Exported IPA"),
+            source: .manual, startedAt: Date(timeIntervalSince1970: 2_000),
+            durationSeconds: 1, recordsInstallState: false
+        ), to: &state)
+
+        XCTAssertEqual(state.logs.first?.output, "Exported IPA")
+        XCTAssertEqual(state.executionStates, previousState)
+        XCTAssertEqual(state.projects.first?.lastBuildDate, Date(timeIntervalSince1970: 1_000))
+    }
+
     func testFailureKeepsPreviousSuccessDateAndRecordsSummary() {
         // First run succeeds.
         apply(BuildResult(success: true, output: "ok"), startedAt: Date(timeIntervalSince1970: 1_000))

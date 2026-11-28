@@ -47,6 +47,7 @@ printf '\n==> build-for-testing (Debug, macOS) ...\n'
     build-for-testing
 
 printf '\n==> test-without-building ...\n'
+TEST_RUNNER_RESIGN_XCODE_PATH="$XCODE_APP" \
 "$XCODEBUILD" \
     -project Resign.xcodeproj \
     -scheme Resign \
