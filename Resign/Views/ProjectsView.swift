@@ -704,7 +704,7 @@ struct ProjectEditSheet: View {
                         }
                     }
 
-                    Text("从已登录账号选择")
+                    Text(project.isIPA ? "自动匹配会保留原签名身份。指定其他 Team 可能无法覆盖安装。" : "从已登录账号选择")
                         .font(.system(size: AppStyle.microSize))
                         .foregroundStyle(.tertiary)
                         .padding(.leading, AppStyle.formLabelWidth + 10)

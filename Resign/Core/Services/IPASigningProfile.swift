@@ -57,9 +57,26 @@ struct IPASigningProfile {
         for (key, value) in result {
             // The full app ID and team have already been validated above.
             if key == "application-identifier" || key == "com.apple.developer.team-identifier" { continue }
-            guard let allowed = entitlements[key], Self.authorizes(value, allowed: allowed) else { return nil }
+            guard let allowed = entitlements[key] else { return nil }
+            if key == "com.apple.developer.associated-domains" {
+                guard Self.authorizesDomains(value, allowed: allowed) else { return nil }
+            } else if !Self.authorizes(value, allowed: allowed) {
+                return nil
+            }
         }
         return result
+    }
+
+    private static func authorizesDomains(_ value: Any, allowed: Any) -> Bool {
+        guard let domains = value as? [String] else { return false }
+        let patterns = (allowed as? [String]) ?? (allowed as? String).map { [$0] } ?? []
+        // A wildcard inside a claimed domain (applinks:*.example.com) is part
+        // of the service declaration. Only the profile supplies the allowlist.
+        return domains.allSatisfy { domain in
+            patterns.contains { pattern in
+                pattern == domain || (pattern.hasSuffix("*") && domain.hasPrefix(pattern.dropLast()))
+            }
+        }
     }
 
     private static func authorizes(_ value: Any, allowed: Any) -> Bool {

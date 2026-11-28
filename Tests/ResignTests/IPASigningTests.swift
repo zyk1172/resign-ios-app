@@ -123,6 +123,101 @@ final class IPASigningTests: XCTestCase {
         ]))
     }
 
+    func testOfflineExportRequiresEveryConfiguredDevice() async throws {
+        var project = try await makeProject()
+        project.deviceUDIDs = ["D1", "D2"]
+        let runner = TestRunner(profile: try makeProfile(devices: ["D1"]))
+        let discovery = ScriptedDeviceDiscovery([])
+        var coordinator = makeCoordinator(runner)
+        coordinator.deviceDiscovery = discovery
+        let output = root.appendingPathComponent("Offline.ipa")
+        let result = await coordinator.execute(BuildRequest(project: project, settings: settings, source: .manual, ipaExportURL: output))
+        XCTAssertFalse(result.success)
+        XCTAssertTrue(result.output.contains("找不到适用于"), result.output)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+        let calls = await discovery.calls
+        XCTAssertEqual(calls, 0)
+    }
+
+    func testUntargetedExportFindsCommonDeviceAcrossProfiles() async throws {
+        var project = try await makeProject()
+        let widget = Self.bundleID + ".widget"
+        project.ipaProfilePaths = [
+            try profileFile("main", makeProfile(devices: ["D1", "D3"], app: Self.bundleID)),
+            try profileFile("widget-new", makeProfile(devices: ["D2"], app: widget))
+        ]
+        let output = root.appendingPathComponent("Common.ipa")
+        let coordinator = makeCoordinator(TestRunner())
+        let disjoint = await coordinator.execute(BuildRequest(project: project, settings: settings, source: .manual, ipaExportURL: output))
+        XCTAssertFalse(disjoint.success)
+        XCTAssertTrue(disjoint.output.contains("共同授权"), disjoint.output)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+
+        project.ipaProfilePaths?.append(try profileFile("widget-older", makeProfile(devices: ["D3"], app: widget, lifetime: 1_800)))
+        let compatible = await coordinator.execute(BuildRequest(project: project, settings: settings, source: .manual, ipaExportURL: output))
+        XCTAssertTrue(compatible.success, compatible.output)
+    }
+
+    func testExportPreservesOriginalAppIDUntilTeamIsExplicit() async throws {
+        var project = try await makeProject(originalID: Self.team + "." + Self.bundleID)
+        let otherTeam = "OTHER12345"
+        let other = try profileFile("other", makeProfile(team: otherTeam, lifetime: 7_200))
+        project.ipaProfilePaths = [other, try profileFile("original", makeProfile())]
+        let output = root.appendingPathComponent("Identity.ipa")
+        let coordinator = makeCoordinator(TestRunner())
+        func export(_ project: iOSProject) async -> BuildResult {
+            await coordinator.execute(BuildRequest(project: project, settings: settings, source: .manual, ipaExportURL: output))
+        }
+
+        let original = await export(project)
+        XCTAssertTrue(original.success, original.output)
+        XCTAssertTrue(original.output.contains("Team " + Self.team), original.output)
+        let saved = try Data(contentsOf: output)
+        project.ipaProfilePaths = [other]
+        let automatic = await export(project)
+        XCTAssertFalse(automatic.success)
+        XCTAssertTrue(automatic.output.contains("改变原 App 的签名身份"), automatic.output)
+        XCTAssertEqual(try Data(contentsOf: output), saved)
+
+        project.teamID = otherTeam
+        let changed = await export(project)
+        XCTAssertTrue(changed.success, changed.output)
+        XCTAssertTrue(changed.output.contains("Team " + otherTeam), changed.output)
+    }
+
+    func testAssociatedDomainsWildcardIsScopedToDomainEntitlement() throws {
+        let key = "com.apple.developer.associated-domains"
+        let claim = ["applinks:*.example.com"]
+        for grant: Any in ["*", ["*"], claim] as [Any] {
+            let profile = try XCTUnwrap(IPASigningProfile(source: Data(), decoded: try makeProfile(domainGrant: grant), now: Date()))
+            let result = profile.signingEntitlements(bundleID: Self.bundleID, original: [key: claim])
+            XCTAssertEqual(result?[key] as? [String], claim)
+            XCTAssertNil(profile.signingEntitlements(bundleID: Self.bundleID, original: ["keychain-access-groups": [Self.team + ".*"]]))
+        }
+        let limited = try XCTUnwrap(IPASigningProfile(source: Data(), decoded: try makeProfile(domainGrant: ["applinks:example.org"]), now: Date()))
+        XCTAssertNil(limited.signingEntitlements(bundleID: Self.bundleID, original: [key: claim]))
+    }
+
+    func testExtractionEnforcesByteAndEntryLimitsAndCleansPartialOutput() async throws {
+        let source = root.appendingPathComponent("Resources")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        for name in ["甲", "乙"] {
+            try Data(repeating: 65, count: 100).write(to: source.appendingPathComponent(name))
+        }
+        let input = root.appendingPathComponent("Small.ipa")
+        try await runTool("/usr/bin/ditto", ["-c", "-k", "--norsrc", source.path, input.path])
+        let output = root.appendingPathComponent("Extracted")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        for (archive, reason) in [(IPAArchive(maxBytes: 199), "展开大小"), (IPAArchive(maxEntries: 1), "数量")] {
+            XCTAssertThrowsError(try archive.extract(input, to: output, deadline: deadline)) {
+                XCTAssertTrue($0.localizedDescription.contains(reason), $0.localizedDescription)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+        }
+        try IPAArchive(maxBytes: 200, maxEntries: 2).extract(input, to: output, deadline: deadline)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: output.path).sorted(), ["甲", "乙"].sorted())
+    }
+
     private func makeDevice(_ udid: String) -> iOSDevice {
         iOSDevice(udid: udid, name: "Phone \(udid)", osVersion: "18", connectionType: "USB", isAvailable: true)
     }
@@ -131,7 +226,7 @@ final class IPASigningTests: XCTestCase {
         BuildCoordinator(runner: runner, buildLockPath: root.appendingPathComponent("lock").path)
     }
 
-    private func makeProject() async throws -> iOSProject {
+    private func makeProject(originalID: String? = nil) async throws -> iOSProject {
         let archive = root.appendingPathComponent("Archive")
         let app = archive.appendingPathComponent("Payload/Fixture.app")
         let widget = app.appendingPathComponent("PlugIns/Widget.appex")
@@ -157,6 +252,12 @@ final class IPASigningTests: XCTestCase {
             ]).write(to: bundle.appendingPathComponent("Info.plist"))
         }
 
+        if let originalID {
+            let claim = root.appendingPathComponent("Original.plist")
+            try plistData(["application-identifier": originalID]).write(to: claim)
+            try await runTool("/usr/bin/codesign", ["--force", "--sign", "-", "--entitlements", claim.path, app.path])
+        }
+
         let input = root.appendingPathComponent("Fixture.IPA")
         try await runTool("/usr/bin/ditto", ["-c", "-k", "--norsrc", archive.path, input.path])
         let profile = root.appendingPathComponent("Fixture.mobileprovision")
@@ -164,17 +265,26 @@ final class IPASigningTests: XCTestCase {
         return iOSProject(name: "Fixture", projectPath: input.path, ipaProfilePaths: [profile.path])
     }
 
-    private func makeProfile(devices: [String] = ["D1"]) throws -> String {
+    private func makeProfile(devices: [String] = ["D1"], team: String = IPASigningTests.team,
+                             app: String = "*", lifetime: TimeInterval = 3_600,
+                             domainGrant: Any? = nil) throws -> String {
+        var grants: [String: Any] = [
+            "application-identifier": "\(team).\(app)", "get-task-allow": true,
+            "keychain-access-groups": ["\(team).*"]
+        ]
+        grants["com.apple.developer.associated-domains"] = domainGrant
         let data = try plistData([
-            "Platform": ["iOS"], "TeamIdentifier": [Self.team],
-            "ProvisionedDevices": devices, "ExpirationDate": Date().addingTimeInterval(3_600),
-            "DeveloperCertificates": [Self.certificate],
-            "Entitlements": [
-                "application-identifier": "\(Self.team).*", "get-task-allow": true,
-                "keychain-access-groups": ["\(Self.team).*"]
-            ]
+            "Platform": ["iOS"], "TeamIdentifier": [team],
+            "ProvisionedDevices": devices, "ExpirationDate": Date().addingTimeInterval(lifetime),
+            "DeveloperCertificates": [Self.certificate], "Entitlements": grants
         ])
         return String(decoding: data, as: UTF8.self)
+    }
+
+    private func profileFile(_ name: String, _ decoded: String) throws -> String {
+        let url = root.appendingPathComponent(name).appendingPathExtension("mobileprovision")
+        try Data(decoded.utf8).write(to: url)
+        return url.path
     }
 
     private func plistData(_ dict: [String: Any]) throws -> Data {
@@ -193,11 +303,11 @@ final class IPASigningTests: XCTestCase {
     /// Substitute the proof of authorization and device handoff. Use real archive tools,
     /// Mach-O inspection and ad-hoc codesign so the test works without a developer account.
     private actor TestRunner: ProcessRunning {
-        let profile: String
+        let profile: String?
         private(set) var signedPaths: [String] = []
         private(set) var installedDevices: [String] = []
 
-        init(profile: String) { self.profile = profile }
+        init(profile: String? = nil) { self.profile = profile }
 
         func run(_ executable: String, arguments: [String], environment: [String: String], currentDirectory: String?) async -> ProcessResult {
             await run(executable, arguments: arguments, environment: environment, currentDirectory: currentDirectory, timeout: 120)
@@ -210,7 +320,11 @@ final class IPASigningTests: XCTestCase {
                 let hash = Insecure.SHA1.hash(data: IPASigningTests.certificate).map { String(format: "%02X", $0) }.joined()
                 return makeProcessResult(exitCode: 0, stdout: "  1) \(hash) \"Fixture\"\n")
             case ("/usr/bin/security", "cms"):
-                return makeProcessResult(exitCode: 0, stdout: profile)
+                if let profile { return makeProcessResult(exitCode: 0, stdout: profile) }
+                guard let path = arguments.last, let decoded = try? String(contentsOfFile: path, encoding: .utf8) else {
+                    return makeProcessResult(exitCode: 1)
+                }
+                return makeProcessResult(exitCode: 0, stdout: decoded)
             case ("/usr/bin/codesign", "--force"):
                 arguments[2] = "-"
                 signedPaths.append(arguments[arguments.count - 1])

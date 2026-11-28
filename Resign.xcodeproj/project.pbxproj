@@ -92,7 +92,9 @@
 		D40AD62A21BDBE69312E1BCB /* ResignTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 009997F57129A77A926039C6 /* ResignTests.swift */; };
 		D8B3E386C1C8DA36DB737779 /* ConfigStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE64871CDBE393810085F77B /* ConfigStore.swift */; };
 		DC9CA0F2E861BFCC0D256B36 /* AppPaths.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C0150E6F9B9109311498924 /* AppPaths.swift */; };
+		E611822270CF86BBC126CCAD /* IPAArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE6233ADE0937697FEDBDDB0 /* IPAArchive.swift */; };
 		E8E55A71211731D8DF2DB185 /* LogRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22A7F3D2DEE4023CB13C444 /* LogRepository.swift */; };
+		EC19093029A9A2EDF96207A1 /* IPAArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE6233ADE0937697FEDBDDB0 /* IPAArchive.swift */; };
 		ED0F64C2E897683CA6E529B8 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 630C9B3255CA9840732E2E0B /* Models.swift */; };
 		F2BD8305A658931F3094B00F /* ProvisioningProfileService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F44B2075EF3F9A9AB5FE60A4 /* ProvisioningProfileService.swift */; };
 		F38CEBF444D2C52218206DCE /* FailureClassifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A52753EB19A5993578BCCD3 /* FailureClassifier.swift */; };
@@ -182,6 +184,7 @@
 		A47EBF52FB3C4F8AB13FDDFC /* AppStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStyle.swift; sourceTree = "<group>"; };
 		A7968E65F21FA71482E39D74 /* ProvisioningProfileServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProvisioningProfileServiceTests.swift; sourceTree = "<group>"; };
 		A81381CD2E6A6416E7E79A78 /* WorkerMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkerMain.swift; sourceTree = "<group>"; };
+		AE6233ADE0937697FEDBDDB0 /* IPAArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPAArchive.swift; sourceTree = "<group>"; };
 		AFC292CC81AD264926D90747 /* AppIconService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIconService.swift; sourceTree = "<group>"; };
 		B1D9FFE8E04E86CDA5DD04BA /* FailureClassifierTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FailureClassifierTests.swift; sourceTree = "<group>"; };
 		B54F15E629D1568D38945622 /* ScheduledRunCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScheduledRunCoordinator.swift; sourceTree = "<group>"; };
@@ -213,6 +216,7 @@
 				67CD071EB421B085A702CC14 /* BuildExecutor.swift */,
 				F3656130F1D2973BD668740C /* DevelopmentTeamService.swift */,
 				25D87A6FC29E49D8897BDEB5 /* DeviceService.swift */,
+				AE6233ADE0937697FEDBDDB0 /* IPAArchive.swift */,
 				7D023D9FF539A5EA8852BBB3 /* IPASigner.swift */,
 				0A311D5AAF33D9116E977E6F /* IPASigningProfile.swift */,
 				7E0B648CC893E372A92376F2 /* MacAppInstaller.swift */,
@@ -534,6 +538,7 @@
 				049974C69880A2F8B5CF9AC6 /* ExecutionStage.swift in Sources */,
 				F38CEBF444D2C52218206DCE /* FailureClassifier.swift in Sources */,
 				723F6450C8A67AD216517956 /* FileLock.swift in Sources */,
+				EC19093029A9A2EDF96207A1 /* IPAArchive.swift in Sources */,
 				0194D850309327F348DB7989 /* IPASigner.swift in Sources */,
 				5E7D0C164B57F0C13159B5CA /* IPASigningProfile.swift in Sources */,
 				E8E55A71211731D8DF2DB185 /* LogRepository.swift in Sources */,
@@ -604,6 +609,7 @@
 				487DD0D3F163EFCB03CF041F /* ExecutionStage.swift in Sources */,
 				847411DCFD088EDE3835704C /* FailureClassifier.swift in Sources */,
 				F4AE6C439815D23059E828EB /* FileLock.swift in Sources */,
+				E611822270CF86BBC126CCAD /* IPAArchive.swift in Sources */,
 				5057A844381B4C52F3E9D91E /* IPASigner.swift in Sources */,
 				01D97220E0A621D84C3C0084 /* IPASigningProfile.swift in Sources */,
 				9FFFF1E7DF96B4C7732F4BD2 /* LogRepository.swift in Sources */,
@@ -722,6 +728,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_INCLUDE_PATHS = "$(inherited) \"$(SRCROOT)/SystemModules\"";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.9;
 			};
@@ -778,6 +785,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
 				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_INCLUDE_PATHS = "$(inherited) \"$(SRCROOT)/SystemModules\"";
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 5.9;
 			};

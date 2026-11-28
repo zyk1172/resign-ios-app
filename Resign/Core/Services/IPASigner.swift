@@ -39,19 +39,8 @@ struct IPASigner {
         guard try input.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
             throw SigningError("请选择一个本地 IPA 文件。")
         }
-        let file = try FileHandle(forReadingFrom: input)
-        defer { try? file.close() }
-        guard try file.read(upToCount: 4) == Data([0x50, 0x4b, 0x03, 0x04]) else {
-            throw SigningError("IPA 文件不是有效的 ZIP 归档。")
-        }
-
         let archive = workspace.appendingPathComponent("Archive", isDirectory: true)
-        try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: false)
-        // BSD tar rejects traversal and avoids following archive symlinks during extraction.
-        try await run("/usr/bin/tar", [
-            "-xf", input.path, "-C", archive.path, "--safe-writes", "--no-mac-metadata",
-            "--no-xattrs", "--no-acls", "--no-fflags", "--no-same-owner", "--no-same-permissions"
-        ], action: "解包 IPA")
+        try IPAArchive().extract(input, to: archive, deadline: deadline)
 
         let app = try Self.mainApp(in: archive)
         let code = try Self.codeToSign(in: app)
@@ -108,20 +97,6 @@ struct IPASigner {
 
     private static func mainApp(in archive: URL) throws -> URL {
         let fm = FileManager.default
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
-        var enumerationError: Error?
-        guard let files = fm.enumerator(at: archive, includingPropertiesForKeys: Array(keys), errorHandler: { _, error in
-            enumerationError = error
-            return false
-        }) else { throw SigningError("无法读取解包后的 IPA 内容。") }
-        for case let url as URL in files {
-            let info = try url.resourceValues(forKeys: keys)
-            guard info.isSymbolicLink != true, info.isDirectory == true || info.isRegularFile == true else {
-                throw SigningError("IPA 包含符号链接或特殊文件：\(url.lastPathComponent)。")
-            }
-        }
-        if let enumerationError { throw enumerationError }
-
         let payload = archive.appendingPathComponent("Payload", isDirectory: true)
         guard try payload.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
             throw SigningError("IPA 缺少 Payload 目录。")
@@ -252,19 +227,39 @@ struct IPASigner {
             }
             return matches
         }
-        // The main app is last. Start with its freshest profiles and use its team and certificate
-        // throughout the bundle, including frameworks and each independently provisioned extension.
-        for main in candidates.last ?? [] {
+        // Signing order places the main app last. Pin that exact profile
+        // while finding a compatible profile for every nested bundle.
+        guard let mainOptions = candidates.last, let original = bundles.last else {
+            throw SigningError("主 App 缺少签名授权。")
+        }
+        let originalID = original.entitlements["application-identifier"] as? String
+        let originalTeam = original.entitlements["com.apple.developer.team-identifier"] as? String
+        func preservesIdentity(_ option: Authorization) -> Bool {
+            (originalID == nil || option.entitlements["application-identifier"] as? String == originalID)
+                && (originalTeam == nil || option.profile.teamID == originalTeam)
+        }
+
+        let preserving = mainOptions.filter(preservesIdentity)
+        let changing = mainOptions.filter { !preservesIdentity($0) }
+        for main in preserving + changing {
             for identity in identities where main.profile.identities.contains(identity) {
-                let matches = candidates.compactMap { options in
-                    options.first { $0.profile.teamID == main.profile.teamID && $0.profile.identities.contains(identity) }
+                let extensions = candidates.dropLast().map { options in
+                    options.filter { $0.profile.teamID == main.profile.teamID && $0.profile.identities.contains(identity) }
                 }
-                if matches.count == bundles.count {
-                    return (identity, Dictionary(uniqueKeysWithValues: zip(bundles.map(\.code.url), matches)))
+                // Explicit targets already occur in every candidate profile.
+                // Without targets, one common UDID witnesses an installable set.
+                let witnesses = devices.first.map { [$0] } ?? main.profile.devices.sorted()
+                for device in witnesses {
+                    let matches = extensions.compactMap { options in options.first { $0.profile.devices.contains(device) } }
+                    guard matches.count == extensions.count else { continue }
+                    if team.isEmpty && !preservesIdentity(main) {
+                        throw SigningError("可用 Profile 会改变原 App 的签名身份，可能无法覆盖已安装的 App。请提供原身份的 Profile，或在项目设置中明确选择新 Team 后重试。")
+                    }
+                    return (identity, Dictionary(uniqueKeysWithValues: zip(bundles.map(\.code.url), matches + [main])))
                 }
             }
         }
-        throw SigningError("主 App 和扩展需要由同一 Team 和同一证书授权的 Profile。")
+        throw SigningError("主 App 和扩展需要同一 Team、同一证书及至少一台共同授权的设备。")
     }
 
     private func loadProfiles(project: iOSProject, workspace: URL) async throws -> [IPASigningProfile] {

@@ -144,7 +144,8 @@ struct BuildCoordinator: Sendable {
 
         if project.isIPA {
             return await executeIPA(
-                request, output: fullOutput, profileDevices: onlineTargets,
+                request, output: fullOutput,
+                profileDevices: request.ipaExportURL == nil ? onlineTargets : requestedDevices,
                 requestedDevices: requestedDevices.isEmpty ? onlineTargets : requestedDevices,
                 discovery: discovery, retry: retry, onProgress: onProgress
             )
