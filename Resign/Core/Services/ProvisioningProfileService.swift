@@ -26,6 +26,11 @@ enum ProvisioningProfileService {
         ]
     }
 
+    static var ipaProfileDirectories: [URL] {
+        defaultDirectories + [FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/MobileDevice/Provisioning Profiles", isDirectory: true)]
+    }
+
     /// 解析目录内所有 profile（损坏/无法解析的文件跳过）。
     static func storedProfiles(directory: URL) -> [StoredProfile] {
         guard let files = try? FileManager.default.contentsOfDirectory(

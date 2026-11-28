@@ -8,6 +8,7 @@ options:
 
 settings:
   base:
+    SWIFT_INCLUDE_PATHS: '$(inherited) "$(SRCROOT)/SystemModules"'
     SWIFT_VERSION: "5.9"
     MACOSX_DEPLOYMENT_TARGET: "14.0"
 

@@ -24,7 +24,9 @@ struct ProjectsView: View {
             if case .success(let urls) = result {
                 for url in urls {
                     let path = url.path
-                    if path.hasSuffix(".xcodeproj") || path.hasSuffix(".xcworkspace") {
+                    let ext = url.pathExtension
+                    if ext == "xcodeproj" || ext == "xcworkspace" ||
+                        (ext.lowercased() == "ipa" && (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true) {
                         store.addProject(path: path)
                     } else {
                         let fm = FileManager.default
@@ -64,7 +66,7 @@ struct ProjectsView: View {
             Text("暂无项目")
                 .font(.system(size: AppStyle.emptyTitleSize, weight: .medium))
                 .foregroundStyle(.secondary)
-            Text("添加 Xcode 项目以开始自动重签名")
+            Text("添加 Xcode 项目或 IPA 以开始重签名")
                 .font(.system(size: AppStyle.emptySubtitleSize))
                 .foregroundStyle(.tertiary)
             Button {
@@ -162,7 +164,7 @@ struct ProjectsView: View {
                     .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("递归扫描文件夹下的所有 Xcode 项目")
+                .help("扫描文件夹中的 Xcode 项目和 IPA 文件")
             }
         }
     }
@@ -216,7 +218,8 @@ struct ProjectCard: View {
                 .padding(.horizontal, 10)
                 .padding(.top, 10)
 
-            Text(project.scheme.isEmpty ? "未设置 Scheme" : project.scheme)
+            Text(project.isIPA ? URL(fileURLWithPath: project.projectPath).lastPathComponent
+                : (project.scheme.isEmpty ? "未设置 Scheme" : project.scheme))
                 .font(.system(size: AppStyle.listSubtitleSize))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -270,7 +273,7 @@ struct ProjectCard: View {
             }
         }
         .task(id: project.projectPath) {
-            appIcon = await store.appIcon(for: project.projectPath)
+            appIcon = project.isIPA ? nil : await store.appIcon(for: project.projectPath)
         }
     }
 
@@ -322,9 +325,8 @@ struct ProjectCard: View {
     private var chipsRow: some View {
         HStack(spacing: 6) {
             metaChip(
-                project.platform == .macos
-                    ? "macOS · \(project.configuration)"
-                    : "iOS · \(project.configuration)",
+                project.isIPA ? "iOS · IPA"
+                    : "\(project.platform == .macos ? "macOS" : "iOS") · \(project.configuration)",
                 color: statusColor
             )
             if let teamID = project.teamID, !teamID.isEmpty {
@@ -364,18 +366,26 @@ struct ProjectCard: View {
     /// 悬浮操作按钮：构建 / 推送（仅 iOS）/ 设置 / 删除。
     private var actionButtons: some View {
         HStack(spacing: 8) {
-            Button(action: onBuild) {
-                Image(systemName: "play.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .frame(width: 28, height: 28)
-                    .background(Color.green.opacity(0.12))
-                    .foregroundStyle(Color.green)
-                    .clipShape(RoundedRectangle(cornerRadius: 7))
+            if project.isIPA {
+                Menu {
+                    Button("签名并安装", action: onBuild)
+                    Button("导出签名 IPA…", action: exportIPA)
+                } label: {
+                    runIcon
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("签名并安装或导出 IPA")
+                .accessibilityLabel("IPA 签名")
+                .disabled(store.isBuilding)
+            } else {
+                Button(action: onBuild) { runIcon }
+                    .buttonStyle(.plain)
+                    .help(project.platform == .macos ? "构建并安装到本机" : "立即构建（按项目默认设备）")
             }
-            .buttonStyle(.plain)
-            .help(project.platform == .macos ? "构建并安装到本机" : "立即构建（按项目默认设备）")
 
-            if project.platform == .ios {
+            if project.isIPA || project.platform == .ios {
                 Button {
                     showingDevicePicker = true
                 } label: {
@@ -419,6 +429,25 @@ struct ProjectCard: View {
         }
     }
 
+    private var runIcon: some View {
+        Image(systemName: "play.fill")
+            .font(.system(size: 11, weight: .semibold))
+            .frame(width: 28, height: 28)
+            .background(Color.green.opacity(0.12))
+            .foregroundStyle(Color.green)
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func exportIPA() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "ipa") ?? .zip]
+        panel.nameFieldStringValue = "\(project.projectName)-signed.ipa"
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            store.startBuildSingle(project, ipaExportURL: url)
+        }
+    }
+
     /// 底部区域：悬停时元数据行淡出、操作按钮淡入。
     private var bottomZone: some View {
         ZStack {
@@ -432,7 +461,7 @@ struct ProjectCard: View {
     }
 
     private var destinationText: String {
-        if project.platform == .macos { return "安装到本机" }
+        if !project.isIPA, project.platform == .macos { return "安装到本机" }
         return project.deviceUDIDs.isEmpty ? "自动选择设备" : "\(project.deviceUDIDs.count) 台设备"
     }
 
@@ -611,37 +640,56 @@ struct ProjectEditSheet: View {
             // Form — 统一「90pt 标签列 + 控件列」网格；字段顺序：
             // 平台（决定下方目标区域）→ Scheme → Configuration → Team → 目标 → 启用
             VStack(spacing: 14) {
-                formRow("平台") {
-                    Picker("", selection: $project.platform) {
-                        Text("iOS / iPadOS").tag(ProjectPlatform.ios)
-                        Text("macOS（本机）").tag(ProjectPlatform.macos)
+                if project.isIPA {
+                    formRow("IPA 文件") {
+                        Text(URL(fileURLWithPath: project.projectPath).lastPathComponent)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(project.projectPath)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: AppStyle.formFieldMaxWidth + 40)
-                }
-
-                formRow("Scheme") {
-                    Picker("", selection: $project.scheme) {
-                        ForEach(schemes.isEmpty ? [project.scheme] : schemes, id: \.self) {
-                            Text($0).tag($0)
+                    formRow("Profiles") {
+                        HStack(spacing: 8) {
+                            Button(profileSelectionTitle, action: chooseProfiles)
+                                .help(project.ipaProfilePaths?.map { URL(fileURLWithPath: $0).lastPathComponent }
+                                    .joined(separator: "\n") ?? "从本机 Xcode 的 Profile 目录自动匹配")
+                            if project.ipaProfilePaths != nil {
+                                Button("恢复自动") { project.ipaProfilePaths = nil }
+                            }
                         }
                     }
-                    .frame(maxWidth: AppStyle.formFieldMaxWidth)
-                }
-
-                formRow("Configuration") {
-                    Picker("", selection: $project.configuration) {
-                        Text("Debug").tag("Debug")
-                        Text("Release").tag("Release")
+                } else {
+                    formRow("平台") {
+                        Picker("", selection: $project.platform) {
+                            Text("iOS / iPadOS").tag(ProjectPlatform.ios)
+                            Text("macOS（本机）").tag(ProjectPlatform.macos)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: AppStyle.formFieldMaxWidth + 40)
                     }
-                    .frame(maxWidth: AppStyle.formFieldMaxWidth)
+
+                    formRow("Scheme") {
+                        Picker("", selection: $project.scheme) {
+                            ForEach(schemes.isEmpty ? [project.scheme] : schemes, id: \.self) {
+                                Text($0).tag($0)
+                            }
+                        }
+                        .frame(maxWidth: AppStyle.formFieldMaxWidth)
+                    }
+
+                    formRow("Configuration") {
+                        Picker("", selection: $project.configuration) {
+                            Text("Debug").tag("Debug")
+                            Text("Release").tag("Release")
+                        }
+                        .frame(maxWidth: AppStyle.formFieldMaxWidth)
+                    }
                 }
 
                 // ── 开发者 Team：手动输入 + 已登录账号下拉 ──
                 VStack(alignment: .leading, spacing: 6) {
                     formRow("开发者 Team") {
                         HStack(spacing: 6) {
-                            TextField("未指定（跟随项目设置）", text: teamTextFieldBinding)
+                            TextField(project.isIPA ? "自动匹配" : "未指定（跟随项目设置）", text: teamTextFieldBinding)
                                 .font(.system(size: 12, design: .monospaced))
                                 .textFieldStyle(.roundedBorder)
                                 .frame(maxWidth: 150)
@@ -656,7 +704,7 @@ struct ProjectEditSheet: View {
                         }
                     }
 
-                    Text("从已登录账号选择")
+                    Text(project.isIPA ? "自动匹配会保留原签名身份。指定其他 Team 可能无法覆盖安装。" : "从已登录账号选择")
                         .font(.system(size: AppStyle.microSize))
                         .foregroundStyle(.tertiary)
                         .padding(.leading, AppStyle.formLabelWidth + 10)
@@ -679,7 +727,7 @@ struct ProjectEditSheet: View {
                 }
 
                 // ── 目标区域：随平台切换 ──
-                if project.platform == .ios {
+                if project.isIPA || project.platform == .ios {
                     formRow("目标设备") {
                         Spacer(minLength: 8)
                         Text(project.deviceUDIDs.isEmpty
@@ -750,15 +798,17 @@ struct ProjectEditSheet: View {
 
             // Actions
             HStack {
-                Button(role: .destructive) {
-                    store.clearBuildCache(for: project)
-                } label: {
-                    Label("清除构建缓存", systemImage: "trash.square")
-                        .font(.system(size: AppStyle.captionSize, weight: .medium))
+                if !project.isIPA {
+                    Button(role: .destructive) {
+                        store.clearBuildCache(for: project)
+                    } label: {
+                        Label("清除构建缓存", systemImage: "trash.square")
+                            .font(.system(size: AppStyle.captionSize, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(store.isBuilding)
+                    .help("删除该项目的增量构建工作区与缓存元数据；下次执行将完整重建。不会影响项目源码。")
                 }
-                .buttonStyle(.bordered)
-                .disabled(store.isBuilding)
-                .help("删除该项目的增量构建工作区与缓存元数据；下次执行将完整重建。不会影响项目源码。")
 
                 Spacer()
                 Button("取消") { dismiss() }
@@ -776,8 +826,25 @@ struct ProjectEditSheet: View {
         }
         .frame(width: 400)
         .onAppear {
-            loadSchemes()
+            if !project.isIPA { loadSchemes() }
             loadTeams()
+        }
+    }
+
+    private var profileSelectionTitle: String {
+        if let paths = project.ipaProfilePaths {
+            return "已选 \(paths.count) 个 Profile…"
+        }
+        return "自动匹配 · 选择文件…"
+    }
+
+    private func chooseProfiles() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "mobileprovision") ?? .data]
+        panel.allowsMultipleSelection = true
+        panel.begin { response in
+            guard response == .OK, !panel.urls.isEmpty else { return }
+            project.ipaProfilePaths = panel.urls.map(\.path)
         }
     }
 

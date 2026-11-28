@@ -14,6 +14,7 @@ enum ExecutionRecorder {
         let durationSeconds: TimeInterval
         /// udid → friendly device name for failure display
         let deviceNames: [String: String]
+        let recordsInstallState: Bool
 
         init(
             projectID: UUID,
@@ -22,7 +23,8 @@ enum ExecutionRecorder {
             source: ExecutionSource,
             startedAt: Date,
             durationSeconds: TimeInterval,
-            deviceNames: [String: String] = [:]
+            deviceNames: [String: String] = [:],
+            recordsInstallState: Bool = true
         ) {
             self.projectID = projectID
             self.projectName = projectName
@@ -31,6 +33,7 @@ enum ExecutionRecorder {
             self.startedAt = startedAt
             self.durationSeconds = durationSeconds
             self.deviceNames = deviceNames
+            self.recordsInstallState = recordsInstallState
         }
     }
 
@@ -74,6 +77,7 @@ enum ExecutionRecorder {
             buildMode: input.result.buildMode
         )
         state.logs.insert(entry, at: 0)
+        guard input.recordsInstallState else { return }
 
         // 统一计算失败摘要：新建与更新执行状态都必须带上，
         // 否则项目第一次失败时 lastFailureSummary 会是 nil。

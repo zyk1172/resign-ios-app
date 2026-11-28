@@ -11,19 +11,22 @@ struct BuildRequest: Sendable {
     var retryPolicyOverride: RetryPolicy?
     /// An explicit target chosen by a one-off push from the GUI.
     var deviceOverride: [String]?
+    var ipaExportURL: URL?
 
     init(
         project: iOSProject,
         settings: AppSettings,
         source: ExecutionSource,
         retryPolicyOverride: RetryPolicy? = nil,
-        deviceOverride: [String]? = nil
+        deviceOverride: [String]? = nil,
+        ipaExportURL: URL? = nil
     ) {
         self.project = project
         self.settings = settings
         self.source = source
         self.retryPolicyOverride = retryPolicyOverride
         self.deviceOverride = deviceOverride
+        self.ipaExportURL = ipaExportURL
     }
 }
 
@@ -80,12 +83,6 @@ struct BuildCoordinator: Sendable {
     var provisioningProfilesDirectories: [URL]? = nil
     var deviceDiscovery: DeviceDiscovering? = nil
 
-    /// Where a finished run installs: paired devices (iOS) or this Mac (macOS).
-    private enum InstallPlan: Sendable {
-        case devices
-        case localMac
-    }
-
     func execute(
         _ request: BuildRequest,
         onProgress: @escaping @Sendable (String) -> Void = { _ in }
@@ -109,28 +106,32 @@ struct BuildCoordinator: Sendable {
         if let validationError = XcodeToolchain.validate(xcodePath: request.settings.xcodePath) {
             return BuildResult(success: false, output: validationError)
         }
-        guard !project.scheme.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard project.isIPA || !project.scheme.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return BuildResult(success: false, output: "错误：项目尚未选择 Scheme")
         }
         guard FileManager.default.fileExists(atPath: project.projectPath) else {
             return BuildResult(success: false, output: "错误：项目路径不存在：\(project.projectPath)")
         }
+        guard request.ipaExportURL == nil || project.isIPA else {
+            return BuildResult(success: false, output: "仅 IPA 项目支持导出签名 IPA。")
+        }
 
         let discovery = deviceDiscovery ?? DeviceService(runner: runner)
         let requestedDevices = request.deviceOverride ?? project.deviceUDIDs
         var fullOutput = ""
-        let installPlan: InstallPlan
-        switch project.platform {
-        case .macos:
-            installPlan = .localMac
-        case .ios:
+        let installsOnDevice = project.isIPA || project.platform == .ios
+        let retry = request.retryPolicyOverride ?? RetryPolicy(settings: request.settings)
+        var onlineTargets: [String] = []
+        if request.ipaExportURL == nil, installsOnDevice {
             let stage = ExecutionStage("设备预检", onProgress: onProgress)
             fullOutput += stage.startedLog
             let freshDevices = await discovery.listDevices(xcodePath: request.settings.xcodePath)
             fullOutput += stage.finish()
             if Task.isCancelled { return .cancelledResult(output: fullOutput) }
             let targets = DeviceSelection.resolveDeviceUDIDs(projectUDIDs: requestedDevices, availableDevices: freshDevices)
-            guard targets.contains(where: { id in freshDevices.contains { $0.udid == id && $0.isAvailable } }) else {
+            let available = Set(freshDevices.filter(\.isAvailable).map(\.udid))
+            onlineTargets = targets.filter(available.contains)
+            guard !onlineTargets.isEmpty else {
                 let reason = "未找到可用的目标设备；请连接、解锁并信任此电脑后重试。"
                 let outcomes = targets.map { id in
                     DeviceInstallOutcome(udid: id, success: false, attempts: 0, output: reason,
@@ -139,7 +140,15 @@ struct BuildCoordinator: Sendable {
                 return BuildResult(success: false, output: fullOutput + "\n错误：\(reason)",
                                    failedDeviceUDIDs: targets, deviceOutcomes: outcomes)
             }
-            installPlan = .devices
+        }
+
+        if project.isIPA {
+            return await executeIPA(
+                request, output: fullOutput,
+                profileDevices: request.ipaExportURL == nil ? onlineTargets : requestedDevices,
+                requestedDevices: requestedDevices.isEmpty ? onlineTargets : requestedDevices,
+                discovery: discovery, retry: retry, onProgress: onProgress
+            )
         }
 
         // Build the local working tree exactly as it is, including local edits.
@@ -236,7 +245,6 @@ struct BuildCoordinator: Sendable {
             fullOutput += "=== BUILD SETTINGS ===\n\(settingsResult.combined)\n"
         }
 
-        let retry = request.retryPolicyOverride ?? RetryPolicy(settings: request.settings)
         var buildSucceeded = false
         var buildMode = decision.mode
         var fallbackPending = false
@@ -330,11 +338,7 @@ struct BuildCoordinator: Sendable {
 
         // 签名审计：嵌入 profile 的团队与有效期写进日志，续签是否真的刷新一目了然。
         if let info = Self.embeddedProfileInfo(appPath: appPath) {
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyy-MM-dd HH:mm"
-            formatter.timeZone = TimeZone.current
-            let team = info.teamID ?? "未知团队"
-            fullOutput += "签名有效期至: \(formatter.string(from: info.expiration))（Team \(team)）\n"
+            fullOutput += Self.signingExpirationLog(info.expiration, teamID: info.teamID)
         }
 
         // 构建成功：写入缓存元数据（best effort，失败只记日志不判失败）。
@@ -362,8 +366,7 @@ struct BuildCoordinator: Sendable {
             }
         }
 
-        switch installPlan {
-        case .localMac:
+        if !installsOnDevice {
             let installer = MacAppInstaller(
                 runner: runner,
                 applicationsDirectory: macInstallDirectory
@@ -377,44 +380,120 @@ struct BuildCoordinator: Sendable {
                 builtAppPath: appPath,
                 buildMode: buildMode
             )
-
-        case .devices:
-            let refreshStage = ExecutionStage("安装前刷新设备", onProgress: onProgress)
-            fullOutput += refreshStage.startedLog
-            let freshDevices = await discovery.listDevices(xcodePath: request.settings.xcodePath)
-            fullOutput += refreshStage.finish()
-            if Task.isCancelled { return .cancelledResult(output: fullOutput) }
-            let deviceUDIDs = DeviceSelection.resolveDeviceUDIDs(projectUDIDs: requestedDevices, availableDevices: freshDevices)
-            guard !deviceUDIDs.isEmpty else {
-                return BuildResult(success: false, output: fullOutput + "\n自动选择未找到当前可用设备；产物已生成，未安装。", builtAppPath: appPath, buildMode: buildMode)
-            }
-            let installer = AppInstaller(runner: runner, deviceDiscovery: discovery,
-                                         timeout: TimeInterval(request.settings.normalized().installTimeoutSeconds))
-            let outcomes = await installer.install(
-                appPath: appPath,
-                deviceUDIDs: deviceUDIDs,
-                xcodePath: request.settings.xcodePath,
-                retry: retry,
-                onProgress: onProgress
-            )
-            for outcome in outcomes {
-                fullOutput += outcome.output
-            }
-            if Task.isCancelled {
-                return BuildResult(success: false, output: fullOutput + "\n任务已取消", cancelled: true,
-                                   deviceOutcomes: outcomes, builtAppPath: appPath, buildMode: buildMode)
-            }
-
-            let failedUDIDs = outcomes.filter { !$0.success }.map(\.udid)
-            return BuildResult(
-                success: failedUDIDs.isEmpty,
-                output: fullOutput,
-                failedDeviceUDIDs: failedUDIDs,
-                deviceOutcomes: outcomes,
-                builtAppPath: appPath,
-                buildMode: buildMode
-            )
         }
+        return await installOnDevices(
+            appPath: appPath, reportedAppPath: appPath, output: fullOutput, buildMode: buildMode,
+            requestedDevices: requestedDevices, settings: request.settings, discovery: discovery,
+            retry: retry, onProgress: onProgress
+        )
+    }
+
+    private func executeIPA(
+        _ request: BuildRequest,
+        output: String,
+        profileDevices: [String],
+        requestedDevices: [String],
+        discovery: DeviceDiscovering,
+        retry: RetryPolicy,
+        onProgress: @escaping @Sendable (String) -> Void
+    ) async -> BuildResult {
+        let project = request.project
+        let settings = request.settings
+        let fm = FileManager.default
+        let workspace = fm.temporaryDirectory.appendingPathComponent("ResignIPA-\(UUID().uuidString)", isDirectory: true)
+        let stage = ExecutionStage("IPA 解包与签名", onProgress: onProgress)
+        var output = output + "\nIPA：\(project.projectPath)\n" + stage.startedLog
+        let signer = IPASigner(
+            runner: runner, xcodePath: settings.xcodePath,
+            profileDirectories: provisioningProfilesDirectories ?? ProvisioningProfileService.ipaProfileDirectories,
+            deadline: ContinuousClock.now.advanced(by: .seconds(settings.normalized().buildTimeoutMinutes * 60))
+        )
+
+        let app: IPASigner.SignedApp
+        do {
+            try fm.createDirectory(at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        } catch {
+            return BuildResult(success: false, output: output + stage.finish() + "\n无法创建 IPA 工作目录：\(error.localizedDescription)")
+        }
+        defer { try? fm.removeItem(at: workspace) }
+        do {
+            app = try await signer.sign(project: project, workspace: workspace, deviceUDIDs: profileDevices)
+        } catch {
+            output += stage.finish()
+            if Task.isCancelled { return .cancelledResult(output: output + "\n任务已取消") }
+            return BuildResult(success: false, output: output + "\nIPA 签名失败：\(error.localizedDescription)")
+        }
+        output += stage.finish()
+        output += "\n签名产物：\(app.url.lastPathComponent)\n"
+        output += Self.signingExpirationLog(app.expiration, teamID: app.teamID)
+
+        if let exportURL = request.ipaExportURL {
+            let exportStage = ExecutionStage("导出签名 IPA", onProgress: onProgress)
+            output += exportStage.startedLog
+            do {
+                try await signer.export(workspace: workspace, input: URL(fileURLWithPath: project.projectPath), to: exportURL)
+                return BuildResult(success: true, output: output + exportStage.finish() + "\n已导出：\(exportURL.path)")
+            } catch {
+                output += exportStage.finish()
+                if Task.isCancelled { return .cancelledResult(output: output + "\n任务已取消") }
+                return BuildResult(success: false, output: output + "\nIPA 导出失败：\(error.localizedDescription)")
+            }
+        }
+
+        return await installOnDevices(
+            appPath: app.url.path, reportedAppPath: nil, output: output, buildMode: nil,
+            requestedDevices: requestedDevices, settings: settings, discovery: discovery,
+            retry: retry, onProgress: onProgress
+        )
+    }
+
+    private func installOnDevices(
+        appPath: String,
+        reportedAppPath: String?,
+        output: String,
+        buildMode: BuildMode?,
+        requestedDevices: [String],
+        settings: AppSettings,
+        discovery: DeviceDiscovering,
+        retry: RetryPolicy,
+        onProgress: @escaping @Sendable (String) -> Void
+    ) async -> BuildResult {
+        var fullOutput = output
+        let refreshStage = ExecutionStage("安装前刷新设备", onProgress: onProgress)
+        fullOutput += refreshStage.startedLog
+        let freshDevices = await discovery.listDevices(xcodePath: settings.xcodePath)
+        fullOutput += refreshStage.finish()
+        if Task.isCancelled { return .cancelledResult(output: fullOutput) }
+        let deviceUDIDs = DeviceSelection.resolveDeviceUDIDs(projectUDIDs: requestedDevices, availableDevices: freshDevices)
+        guard !deviceUDIDs.isEmpty else {
+            return BuildResult(success: false, output: fullOutput + "\n自动选择未找到当前可用设备；产物已生成，未安装。", builtAppPath: reportedAppPath, buildMode: buildMode)
+        }
+        let installer = AppInstaller(runner: runner, deviceDiscovery: discovery,
+                                     timeout: TimeInterval(settings.normalized().installTimeoutSeconds))
+        let outcomes = await installer.install(
+            appPath: appPath,
+            deviceUDIDs: deviceUDIDs,
+            xcodePath: settings.xcodePath,
+            retry: retry,
+            onProgress: onProgress
+        )
+        for outcome in outcomes {
+            fullOutput += outcome.output
+        }
+        if Task.isCancelled {
+            return BuildResult(success: false, output: fullOutput + "\n任务已取消", cancelled: true,
+                               deviceOutcomes: outcomes, builtAppPath: reportedAppPath, buildMode: buildMode)
+        }
+
+        let failedUDIDs = outcomes.filter { !$0.success }.map(\.udid)
+        return BuildResult(
+            success: failedUDIDs.isEmpty,
+            output: fullOutput,
+            failedDeviceUDIDs: failedUDIDs,
+            deviceOutcomes: outcomes,
+            builtAppPath: reportedAppPath,
+            buildMode: buildMode
+        )
     }
 
     // MARK: - Workspace & products
@@ -488,6 +567,13 @@ struct BuildCoordinator: Sendable {
             return bundleID
         }
         return nil
+    }
+
+    private static func signingExpirationLog(_ expiration: Date, teamID: String?) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        formatter.timeZone = TimeZone.current
+        return "签名有效期至: \(formatter.string(from: expiration))（Team \(teamID ?? "未知团队")）\n"
     }
 
     /// 读取 iOS App 内嵌 provisioning profile 的过期时间。
