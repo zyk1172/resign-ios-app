@@ -72,13 +72,21 @@ final class FailureClassifierTests: XCTestCase {
             "error: No Account for Team \"9KXSB4HR69\". Add a new account in Accounts settings."
         )
         XCTAssertEqual(summary?.location, "签名")
-        XCTAssertTrue(summary?.reason.contains("没有登录 Xcode") == true)
+        XCTAssertEqual(summary?.reason, FailureClassifier.xcodeSignInMessage)
     }
 
     func testNoAccountsTakesPriorityOverMissingProfiles() {
         let output = "error: No Accounts: Add a new account in Accounts settings.\nerror: No profiles for 'com.example' were found"
         XCTAssertEqual(FailureClassifier.classify(output), .fatal)
         XCTAssertTrue(FailureClassifier.diagnose(output)?.reason.contains("登录") == true)
+    }
+
+    func testExpiredSessionRequiresSignInWhileMissingProfileAloneDoesNot() {
+        let expired = "error: Your session has expired. Please log in. Network connection was lost."
+        XCTAssertTrue(BuildResult(success: false, output: expired).requiresXcodeSignIn)
+        XCTAssertEqual(FailureClassifier.classify(expired), .fatal)
+        XCTAssertFalse(BuildResult(success: false, output: "error: No profiles for 'com.example' were found").requiresXcodeSignIn)
+        XCTAssertFalse(BuildResult.cancelledResult(output: expired).requiresXcodeSignIn)
     }
 
     func testHistoricalSourceFailureLogKeepsActionableSummaryAfterRoundTrip() throws {

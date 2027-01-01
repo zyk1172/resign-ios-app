@@ -19,6 +19,7 @@ final class BuildCoordinatorTests: XCTestCase {
     private var xcodePath: String!
     private var projectPath: String!
     private var cacheDirectory: URL!
+    private var profileDirectory: URL!
 
     override func setUpWithError() throws {
         projectRoot = FileManager.default.temporaryDirectory
@@ -40,6 +41,7 @@ final class BuildCoordinatorTests: XCTestCase {
         try FileManager.default.createDirectory(atPath: projectPath, withIntermediateDirectories: true)
 
         cacheDirectory = stateRoot.appendingPathComponent("BuildCache", isDirectory: true)
+        profileDirectory = stateRoot.appendingPathComponent("profiles", isDirectory: true)
         try FileManager.default.createDirectory(at: stateRoot, withIntermediateDirectories: true)
     }
 
@@ -83,13 +85,14 @@ final class BuildCoordinatorTests: XCTestCase {
         return url
     }
 
-    private func buildSettingsJSON(targets: [(target: String, wrapper: String)]) -> ProcessResult {
+    private func buildSettingsJSON(targets: [(target: String, wrapper: String)], bundleID: String = "") -> ProcessResult {
         let payload: [[String: Any]] = targets.map { target in
             [
                 "target": target.target,
                 "buildSettings": [
                     "TARGET_BUILD_DIR": productsDir.path,
-                    "WRAPPER_NAME": target.wrapper
+                    "WRAPPER_NAME": target.wrapper,
+                    "PRODUCT_BUNDLE_IDENTIFIER": bundleID
                 ]
             ]
         }
@@ -106,6 +109,7 @@ final class BuildCoordinatorTests: XCTestCase {
         coordinator.derivedDataRoot = derivedDataRoot ?? stateRoot.appendingPathComponent("derived", isDirectory: true)
         coordinator.buildLockPath = lockPath ?? stateRoot.appendingPathComponent("build.lock").path
         coordinator.buildCacheDirectory = cacheDirectory
+        coordinator.provisioningProfilesDirectories = [profileDirectory]
         coordinator.deviceDiscovery = FixedDeviceDiscovery(devices: makeDevices())
         return coordinator
     }
@@ -563,53 +567,76 @@ final class BuildCoordinatorTests: XCTestCase {
 
     // MARK: - Provisioning profile refresh
 
-    func testStaleStoredProfilesDeletedBeforeSigningWhenBundleIDKnown() async throws {
-        let runner = MockProcessRunner()
-        createApp("Demo.app")
-        let project = makeProject(deviceUDIDs: ["D1"])
-
-        // 预置缓存元数据（含 bundleID）+ 一份同 Bundle ID 的旧 profile
-        try BuildCacheManager.saveMetadata(
-            BuildArtifactMetadata(
-                projectID: project.id,
-                fingerprint: "whatever",
-                xcodeVersion: "Xcode 27.0\nBuild version 27A5209h",
-                builtAt: Date(),
-                scheme: "Demo",
-                configuration: "Debug",
-                platform: .ios,
-                teamID: nil,
-                projectPath: projectPath,
-                productName: "Demo.app",
-                bundleIdentifier: "com.resign.test.demo",
-                buildSucceeded: true
-            ),
-            directory: cacheDirectory
-        )
-        let profileStore = stateRoot.appendingPathComponent("profiles", isDirectory: true)
-        try FileManager.default.createDirectory(at: profileStore, withIntermediateDirectories: true)
-        let xml = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <plist version="1.0"><dict>
-        <key>Name</key><string>old</string>
-        <key>TeamIdentifier</key><array><string>OLDTEAM123</string></array>
-        <key>Entitlements</key><dict><key>application-identifier</key><string>OLDTEAM123.com.resign.test.demo</string></dict>
-        </dict></plist>
-        """
-        try (Data("cms".utf8) + Data(xml.utf8)).write(to: profileStore.appendingPathComponent("old.mobileprovision"))
+    private func prepareProfileRefresh(_ runner: MockProcessRunner) throws -> URL {
+        let bundleID = "com.resign.test.demo"
+        let plist: [String: Any] = [
+            "Name": "old",
+            "TeamIdentifier": ["OLDTEAM123"],
+            "ExpirationDate": Date().addingTimeInterval(86_400),
+            "Entitlements": ["application-identifier": "OLDTEAM123.\(bundleID)"]
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try FileManager.default.createDirectory(at: profileDirectory, withIntermediateDirectories: true)
+        let profile = profileDirectory.appendingPathComponent("old.mobileprovision")
+        try (Data("cms".utf8) + data).write(to: profile)
 
         runner.enqueueVersion()
-        runner.enqueue(buildSettingsJSON(targets: [("Demo", "Demo.app")]))
-        runner.enqueue(makeProcessResult(exitCode: 0, stdout: "BUILD SUCCEEDED"))
+        runner.enqueue(buildSettingsJSON(targets: [("Demo", "Demo.app")], bundleID: bundleID))
+        return profile
+    }
+
+    func testSuccessfulRenewalStagesOldProfileBeforeSigningAndDiscardsItAfterInstallation() async throws {
+        let runner = MockProcessRunner()
+        createApp("Demo.app")
+        let profile = try prepareProfileRefresh(runner)
+        runner.enqueue(makeProcessResult(exitCode: 0, stdout: "BUILD SUCCEEDED")) { _ in
+            XCTAssertFalse(FileManager.default.fileExists(atPath: profile.path))
+        }
         runner.enqueue(makeProcessResult(exitCode: 0)) // D1
 
-        var coordinator = makeCoordinator(runner: runner)
-        coordinator.provisioningProfilesDirectories = [profileStore]
-        let result = await coordinator.execute(makeRequest(project: project))
+        let result = await makeCoordinator(runner: runner).execute(makeRequest(project: makeProject(deviceUDIDs: ["D1"])))
 
         XCTAssertTrue(result.success, result.output)
-        XCTAssertTrue(result.output.contains("已清除 1 个旧 provisioning profile"), "旧 profile 必须在签名前清除，强制重新生成")
-        XCTAssertTrue(ProvisioningProfileService.storedProfiles(directory: profileStore).isEmpty)
+        XCTAssertTrue(result.output.contains("已暂存 1 个旧描述文件"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: profile.path))
+    }
+
+    func testAccountFailureRestoresOriginalProfileAndStopsBeforeRetryOrInstall() async throws {
+        let runner = MockProcessRunner()
+        let profile = try prepareProfileRefresh(runner)
+        let original = try Data(contentsOf: profile)
+        runner.enqueue(makeProcessResult(exitCode: 65, stderr: """
+        error: No Accounts: Add a new account in Accounts settings.
+        error: No profiles for 'com.resign.test.demo' were found.
+        """)) { _ in
+            XCTAssertFalse(FileManager.default.fileExists(atPath: profile.path))
+        }
+
+        let result = await makeCoordinator(runner: runner).execute(makeRequest(project: makeProject()))
+
+        XCTAssertFalse(result.success)
+        XCTAssertTrue(result.requiresXcodeSignIn)
+        XCTAssertTrue(result.output.contains("已恢复 1 个仍有效的描述文件"))
+        XCTAssertEqual(try Data(contentsOf: profile), original)
+        XCTAssertEqual(runner.calls(to: "xcodebuild").filter { $0.arguments.last == "build" }.count, 1)
+        XCTAssertTrue(runner.calls(to: "xcrun").isEmpty)
+    }
+
+    func testCancelledRenewalRestoresOriginalProfile() async throws {
+        let runner = MockProcessRunner()
+        let profile = try prepareProfileRefresh(runner)
+        let original = try Data(contentsOf: profile)
+        runner.enqueue(makeProcessResult(exitCode: 130)) { _ in
+            XCTAssertFalse(FileManager.default.fileExists(atPath: profile.path))
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        let coordinator = makeCoordinator(runner: runner)
+        let request = makeRequest(project: makeProject())
+
+        let result = await Task { await coordinator.execute(request) }.value
+
+        XCTAssertTrue(result.cancelled)
+        XCTAssertEqual(try Data(contentsOf: profile), original)
     }
 
     // MARK: - Signature audit

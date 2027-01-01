@@ -1,43 +1,45 @@
 import XCTest
 @testable import Resign
 
-/// profile 存储清理测试：删除当前 App 的旧 profile（含扩展），
-/// 保留其他 App 的 profile；只有 Resign 管理的目录会被触碰。
 final class ProvisioningProfileServiceTests: XCTestCase {
+    private var rootDirectory: URL!
     private var storeDirectory: URL!
     private var otherDirectory: URL!
 
     override func setUpWithError() throws {
-        storeDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("profile-store-\(UUID().uuidString)", isDirectory: true)
-        otherDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("profile-other-\(UUID().uuidString)", isDirectory: true)
+        rootDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("profile-refresh-\(UUID().uuidString)", isDirectory: true)
+        storeDirectory = rootDirectory.appendingPathComponent("profiles", isDirectory: true)
+        otherDirectory = rootDirectory.appendingPathComponent("other-profiles", isDirectory: true)
         try FileManager.default.createDirectory(at: storeDirectory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: otherDirectory, withIntermediateDirectories: true)
     }
 
     override func tearDownWithError() throws {
-        try? FileManager.default.removeItem(at: storeDirectory)
-        try? FileManager.default.removeItem(at: otherDirectory)
+        try? FileManager.default.removeItem(at: rootDirectory)
     }
 
+    @discardableResult
     private func writeProfile(
         named name: String,
         in directory: URL,
         teamID: String = "9KXSB4HR69",
-        appID: String = "9KXSB4HR69.com.example.demo"
-    ) throws {
+        appID: String = "9KXSB4HR69.com.example.demo",
+        expiration: String = "2099-01-01T00:00:00Z"
+    ) throws -> URL {
         let xml = """
         <?xml version="1.0" encoding="UTF-8"?>
         <plist version="1.0"><dict>
         <key>Name</key><string>iOS Team Provisioning Profile: \(appID)</string>
         <key>TeamIdentifier</key><array><string>\(teamID)</string></array>
-        <key>ExpirationDate</key><date>2026-09-06T00:00:00Z</date>
+        <key>ExpirationDate</key><date>\(expiration)</date>
         <key>Entitlements</key><dict><key>application-identifier</key><string>\(appID)</string></dict>
         </dict></plist>
         """
         let payload = Data("cms-noise".utf8) + Data(xml.utf8) + Data("sig".utf8)
-        try payload.write(to: directory.appendingPathComponent("\(name).mobileprovision"))
+        let url = directory.appendingPathComponent("\(name).mobileprovision")
+        try payload.write(to: url)
+        return url
     }
 
     func testParseExtractsTeamAppIDAndExpiration() throws {
@@ -49,35 +51,55 @@ final class ProvisioningProfileServiceTests: XCTestCase {
         XCTAssertNotNil(profiles.first?.expirationDate)
     }
 
-    func testDeleteRemovesAppAndExtensionProfilesButKeepsOthers() throws {
+    func testSuccessfulRefreshReplacesStagedAppAndExtensionProfiles() throws {
         try writeProfile(named: "app", in: storeDirectory, appID: "9KXSB4HR69.com.example.demo")
         try writeProfile(named: "ext", in: storeDirectory, appID: "9KXSB4HR69.com.example.demo.Widget")
         try writeProfile(named: "other", in: storeDirectory, appID: "JUQXD87P93.com.other.app")
-        try writeProfile(named: "unrelated", in: otherDirectory, appID: "9KXSB4HR69.com.example.demo")
+        try writeProfile(named: "legacy-app", in: otherDirectory)
 
-        let removed = try ProvisioningProfileService.deleteStoredProfiles(
-            bundleID: "com.example.demo",
-            directories: [storeDirectory, otherDirectory]
-        )
+        let refresh = ProvisioningProfileService.Refresh(directories: [storeDirectory, otherDirectory])
+        XCTAssertEqual(try refresh.stage(bundleID: "com.example.demo"), 3)
+        XCTAssertEqual(ProvisioningProfileService.storedProfiles(directory: storeDirectory).map(\.url.lastPathComponent),
+                       ["other.mobileprovision"])
+        XCTAssertTrue(ProvisioningProfileService.storedProfiles(directory: otherDirectory).isEmpty)
 
-        XCTAssertEqual(removed, 3, "主 App + 扩展 + 其他目录中的同 Bundle ID profile 都要清除")
-        XCTAssertEqual(ProvisioningProfileService.storedProfiles(directory: storeDirectory).count, 1, "只保留其他 App 的 profile")
-        XCTAssertEqual(ProvisioningProfileService.storedProfiles(directory: storeDirectory).first?.applicationID, "JUQXD87P93.com.other.app")
+        let fresh = try writeProfile(named: "fresh", in: storeDirectory)
+        XCTAssertTrue(refresh.finish(restoring: false).errors.isEmpty)
+        XCTAssertEqual(refresh.finish(restoring: true).restored, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fresh.path))
     }
 
-    func testDeleteWithEmptyBundleIDIsNoOp() throws {
+    func testInterruptedRefreshRestoresValidFilesWithoutOverwritingNewProfile() throws {
+        let original = try writeProfile(named: "app", in: storeDirectory)
+        let originalData = try Data(contentsOf: original)
+        let extensionProfile = try writeProfile(named: "extension", in: otherDirectory,
+                                                appID: "9KXSB4HR69.com.example.demo.Widget")
+        let expired = try writeProfile(named: "expired", in: storeDirectory, expiration: "2000-01-01T00:00:00Z")
+        let directories = [try XCTUnwrap(storeDirectory), try XCTUnwrap(otherDirectory)]
+
+        XCTAssertEqual(try ProvisioningProfileService.Refresh(directories: directories).stage(bundleID: "com.example.demo"), 3)
+        try writeProfile(named: "app", in: storeDirectory, expiration: "2099-06-01T00:00:00Z")
+        let newData = try Data(contentsOf: original)
+        let recovered = ProvisioningProfileService.Refresh(directories: directories).finish(restoring: true)
+
+        XCTAssertTrue(recovered.errors.isEmpty)
+        XCTAssertEqual(recovered.restored, 2)
+        XCTAssertEqual(try Data(contentsOf: original), newData)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: extensionProfile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expired.path))
+        let cache = ProvisioningProfileService.storedProfiles(directory: storeDirectory)
+        XCTAssertEqual(try Set(cache.map { try Data(contentsOf: $0.url) }), [originalData, newData])
+    }
+
+    func testStageWithEmptyBundleIDIsNoOp() throws {
         try writeProfile(named: "app", in: storeDirectory)
-        let removed = try ProvisioningProfileService.deleteStoredProfiles(
-            bundleID: "",
-            directories: [storeDirectory]
-        )
-        XCTAssertEqual(removed, 0)
+        XCTAssertEqual(try ProvisioningProfileService.Refresh(directories: [storeDirectory]).stage(bundleID: ""), 0)
         XCTAssertEqual(ProvisioningProfileService.storedProfiles(directory: storeDirectory).count, 1)
     }
 
     func testGarbageFileIsSkippedWithoutFailure() throws {
         try Data("random bytes".utf8).write(to: storeDirectory.appendingPathComponent("broken.mobileprovision"))
         XCTAssertEqual(ProvisioningProfileService.storedProfiles(directory: storeDirectory).count, 0)
-        XCTAssertEqual(try ProvisioningProfileService.deleteStoredProfiles(bundleID: "x", directories: [storeDirectory]), 0)
+        XCTAssertEqual(try ProvisioningProfileService.Refresh(directories: [storeDirectory]).stage(bundleID: "x"), 0)
     }
 }

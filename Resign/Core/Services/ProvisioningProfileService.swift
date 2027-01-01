@@ -3,12 +3,9 @@ import Foundation
 /// 管理存储在 `~/Library/Developer/Xcode/UserData/Provisioning Profiles/`
 /// 的本地 provisioning profile。
 ///
-/// 关键职责：在签名构建前删除该 App 的旧 profile。xcodebuild
-/// `-allowProvisioningUpdates` 的行为是"存储里有有效 profile 就直接复用"，
-/// 即使项目已切换 Team / 设备注册已变化——这会导致构建出的 App 嵌着旧
-/// 团队或旧设备列表的 profile，安装失败（0xe8008012）或装上后过期失效。
-/// 删除旧 profile 后，xcodebuild 才会为当前 Team + 当前已注册设备重新
-/// 生成新 profile（免费账号有效期 = 创建时刻 + 7 天）。
+/// Xcode may reuse a valid cached profile instead of extending a free team's
+/// seven-day validity. Move the project's profiles out of its search path
+/// during renewal so they can be restored if the run does not complete.
 enum ProvisioningProfileService {
 
     struct StoredProfile: Equatable, Sendable {
@@ -35,15 +32,20 @@ enum ProvisioningProfileService {
     static func storedProfiles(directory: URL) -> [StoredProfile] {
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: nil,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         ) else { return [] }
 
         return files.compactMap { url in
-            let ext = url.pathExtension.lowercased()
-            guard ext == "mobileprovision" || ext == "provisionprofile" else { return nil }
+            guard isProfileFile(url) else { return nil }
             return parse(url: url)
         }
+    }
+
+    private static func isProfileFile(_ url: URL) -> Bool {
+        guard ["mobileprovision", "provisionprofile"].contains(url.pathExtension.lowercased()),
+              let attributes = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+        return attributes.isRegularFile == true && attributes.isSymbolicLink != true
     }
 
     /// 解析单个 profile（mobileprovision = CMS 包裹的明文 XML plist）。
@@ -69,28 +71,108 @@ enum ProvisioningProfileService {
         )
     }
 
-    /// 删除 application-identifier 对应 `bundleID`（主 App）或以其为前缀
-    /// （App 扩展，如 `TEAMID.bundleID.Widget`）的旧 profile，返回删除数量。
-    /// application-identifier 形如 `TEAMID（10 位）.bundleID`；只触碰 profile
-    /// 存储目录内的文件。
-    @discardableResult
-    static func deleteStoredProfiles(
-        bundleID: String,
-        directories: [URL] = defaultDirectories
-    ) throws -> Int {
-        guard !bundleID.isEmpty else { return 0 }
-        var removed = 0
-        for directory in directories {
-            for profile in storedProfiles(directory: directory) {
-                guard let appID = profile.applicationID else { continue }
-                // 剥离 "TEAMID." 前缀（团队 ID 固定 10 位）
-                let idPart = appID.count > 11 ? String(appID.dropFirst(11)) : appID
-                let matches = idPart == bundleID || idPart.hasPrefix(bundleID + ".")
-                guard matches else { continue }
-                try? FileManager.default.removeItem(at: profile.url)
-                removed += 1
+    struct Refresh {
+        let directories: [URL]
+
+        struct Outcome {
+            var restored = 0
+            var errors: [String] = []
+
+            var log: String {
+                let recovery = restored > 0 ? "\n已恢复 \(restored) 个仍有效的描述文件。\n" : ""
+                return recovery + errors.map { "\n描述文件暂存处理失败：\($0)\n" }.joined()
             }
         }
-        return removed
+
+        /// The sibling directory stays on the same volume and is available
+        /// for recovery after the GUI or worker is interrupted.
+        private func backupDirectory(for directory: URL) -> URL {
+            directory.deletingLastPathComponent().appendingPathComponent(
+                ".Resign-\(directory.lastPathComponent)-refresh", isDirectory: true
+            )
+        }
+
+        func stage(bundleID: String) throws -> Int {
+            guard !bundleID.isEmpty else { return 0 }
+            let files = FileManager.default
+            var staged = 0
+            for directory in directories {
+                let matching = ProvisioningProfileService.storedProfiles(directory: directory).filter { profile in
+                    guard let identifier = profile.applicationID,
+                          let separator = identifier.firstIndex(of: "."),
+                          profile.expirationDate != nil else { return false }
+                    let appID = identifier[identifier.index(after: separator)...]
+                    return appID == bundleID || appID.hasPrefix(bundleID + ".")
+                }
+                guard !matching.isEmpty else { continue }
+                let backup = backupDirectory(for: directory)
+                try files.createDirectory(
+                    at: backup, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+                )
+                for profile in matching {
+                    let destination = backup.appendingPathComponent(profile.url.lastPathComponent)
+                    try files.moveItem(at: profile.url, to: destination)
+                    staged += 1
+                }
+            }
+            return staged
+        }
+
+        func finish(restoring: Bool, now: Date = Date()) -> Outcome {
+            let files = FileManager.default
+            var outcome = Outcome()
+            for directory in directories {
+                let backup = backupDirectory(for: directory)
+                guard files.fileExists(atPath: backup.path) else { continue }
+                do {
+                    let attributes = try backup.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                    guard attributes.isDirectory == true, attributes.isSymbolicLink != true else {
+                        outcome.errors.append("无法使用暂存目录 \(backup.path)")
+                        continue
+                    }
+                    let pending = try files.contentsOfDirectory(
+                        at: backup, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+                    )
+                    for staged in pending {
+                        guard ProvisioningProfileService.isProfileFile(staged),
+                              let expiration = ProvisioningProfileService.parse(url: staged)?.expirationDate else {
+                            outcome.errors.append("无法读取暂存描述文件 \(staged.path)")
+                            continue
+                        }
+                        do {
+                            if restoring, expiration > now {
+                                try restore(staged, into: directory, files: files)
+                                outcome.restored += 1
+                            } else {
+                                try files.removeItem(at: staged)
+                            }
+                        } catch {
+                            outcome.errors.append("暂存描述文件 \(staged.path)：\(error.localizedDescription)")
+                        }
+                    }
+                    if try files.contentsOfDirectory(atPath: backup.path).isEmpty {
+                        try files.removeItem(at: backup)
+                    }
+                } catch {
+                    outcome.errors.append("暂存目录 \(backup.path)：\(error.localizedDescription)")
+                }
+            }
+            return outcome
+        }
+
+        private func restore(_ staged: URL, into directory: URL, files: FileManager) throws {
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+            var destination = directory.appendingPathComponent(staged.lastPathComponent)
+            if files.fileExists(atPath: destination.path) {
+                if files.contentsEqual(atPath: staged.path, andPath: destination.path) {
+                    try files.removeItem(at: staged)
+                    return
+                }
+                // Xcode may have populated the cache while the original was staged.
+                destination = directory.appendingPathComponent(UUID().uuidString)
+                    .appendingPathExtension(staged.pathExtension)
+            }
+            try files.moveItem(at: staged, to: destination)
+        }
     }
 }

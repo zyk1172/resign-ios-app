@@ -304,11 +304,16 @@ final class AppStore {
         var succeeded = 0
         var failed = 0
         var partial = 0
+        var needsXcodeSignIn = false
 
         for (index, project) in enabled.enumerated() {
             if Task.isCancelled { break }
             let result = await performBuild(of: project, source: .manual)
             if result.cancelled { break }
+            if result.requiresXcodeSignIn, !needsXcodeSignIn {
+                needsXcodeSignIn = true
+                notifyXcodeSignInRequired()
+            }
             if result.success { succeeded += 1 } else if result.isPartialSuccess { partial += 1 } else { failed += 1 }
 
             if index < enabled.count - 1 && settings.buildCooldownSeconds > 0 {
@@ -327,6 +332,10 @@ final class AppStore {
             return
         }
 
+        if needsXcodeSignIn {
+            statusMessage = FailureClassifier.xcodeSignInMessage
+            return
+        }
         statusMessage = failed == 0 && partial == 0 ? "全部完成" : "完成：\(succeeded) 成功，\(partial) 部分成功，\(failed) 失败"
         if settings.notifyOnComplete {
             NotificationService.send(
@@ -353,6 +362,9 @@ final class AppStore {
         let result = await performBuild(of: project, source: .manual, deviceOverride: deviceOverride, ipaExportURL: ipaExportURL)
         if result.cancelled {
             statusMessage = "任务已取消"
+        } else if result.requiresXcodeSignIn {
+            statusMessage = FailureClassifier.xcodeSignInMessage
+            notifyXcodeSignInRequired()
         } else if ipaExportURL != nil {
             statusMessage = result.success ? "\(project.name) 已导出签名 IPA" : "\(project.name) 导出失败，请查看日志"
             showToast(result.success ? .success : .error, statusMessage)
@@ -364,6 +376,13 @@ final class AppStore {
         } else {
             let action = project.isIPA ? "签名安装" : "构建"
             statusMessage = "\(project.name) \(action)\(result.success ? "成功" : "失败")"
+        }
+    }
+
+    private func notifyXcodeSignInRequired() {
+        showToast(.error, FailureClassifier.xcodeSignInMessage)
+        if settings.notifyOnComplete {
+            NotificationService.send(title: "Resign", body: FailureClassifier.xcodeSignInMessage)
         }
     }
 

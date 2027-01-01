@@ -15,6 +15,14 @@ enum FailureClass: Equatable, Sendable {
 }
 
 enum FailureClassifier {
+    static let xcodeSignInMessage = "当前 Team 对应的 Apple 账号没有登录 Xcode。请到 Xcode → Settings → Accounts 重新登录后重试。"
+
+    static func requiresXcodeSignIn(_ output: String) -> Bool {
+        let text = output.lowercased()
+        return text.contains("no account for team") || text.contains("no accounts: add a new account")
+            || text.contains("your session has expired")
+    }
+
     static let transientMarkers = [
         "timed out", "timeout", "temporarily unavailable",
         "device unavailable", "lost connection", "connection interrupted",
@@ -30,8 +38,6 @@ enum FailureClassifier {
         "maximum number of apps for free development profiles",
         "failed registering bundle identifier",
         "cannot be registered to your development team",
-        "no account for team",
-        "no accounts: add a new account",
         "no profiles for",
         "developer mode is disabled",
         "developer mode has not been enabled",
@@ -50,7 +56,7 @@ enum FailureClassifier {
 
     static func classify(_ output: String) -> FailureClass {
         let text = output.lowercased()
-        if fatalMarkers.contains(where: { text.contains($0) }) {
+        if requiresXcodeSignIn(output) || fatalMarkers.contains(where: { text.contains($0) }) {
             return .fatal
         }
         if deviceActionReason(output) != nil { return .requiresUserAction }
@@ -84,6 +90,9 @@ enum FailureClassifier {
 
         // Keep deterministic signing/account failures ahead of secondary
         // device or timeout messages, matching the retry classification.
+        if requiresXcodeSignIn(output) {
+            return BuildErrorSummary(location: "签名", reason: xcodeSignInMessage)
+        }
         if let known = knownFailureSummary(text) { return known }
         if let reason = deviceActionReason(output) {
             return BuildErrorSummary(location: "设备", reason: reason)
@@ -200,14 +209,6 @@ enum FailureClassifier {
             return BuildErrorSummary(
                 location: "签名",
                 reason: "这个 Bundle ID 已被另一个开发者账号注册，当前 Team 无法注册它。请把项目的 Team 改回注册过该 Bundle ID 的账号，或修改 Bundle ID。"
-            )
-        }
-
-        // Team's Apple ID is not signed into Xcode.
-        if text.contains("no account for team") || text.contains("no accounts: add a new account") {
-            return BuildErrorSummary(
-                location: "签名",
-                reason: "当前 Team 对应的 Apple ID 没有登录 Xcode。请到 Xcode → Settings → Accounts 登录该账号后重试。"
             )
         }
 

@@ -13,6 +13,7 @@ enum ProductResolver {
         let targetName: String
         let wrapperName: String
         let path: String
+        let bundleIdentifier: String?
     }
 
     /// Extracts .app candidates from `xcodebuild -showBuildSettings -json` output.
@@ -29,7 +30,10 @@ enum ProductResolver {
             return Candidate(
                 targetName: target["target"] as? String ?? "",
                 wrapperName: wrapperName,
-                path: URL(fileURLWithPath: buildDirectory).appendingPathComponent(wrapperName).path
+                path: URL(fileURLWithPath: buildDirectory).appendingPathComponent(wrapperName).path,
+                bundleIdentifier: (settings["PRODUCT_BUNDLE_IDENTIFIER"] as? String).flatMap {
+                    $0.isEmpty ? nil : $0
+                }
             )
         }
     }
