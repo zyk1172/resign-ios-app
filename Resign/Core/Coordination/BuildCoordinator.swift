@@ -32,7 +32,7 @@ struct BuildRequest: Sendable {
 
 struct BuildResult: Sendable {
     let success: Bool
-    let output: String
+    var output: String
     var failedDeviceUDIDs: [String] = []
     var cancelled: Bool = false
     /// True when the run never started because the cross-process lock was held.
@@ -45,6 +45,10 @@ struct BuildResult: Sendable {
 
     var isPartialSuccess: Bool {
         !cancelled && deviceOutcomes.contains { $0.success } && deviceOutcomes.contains { !$0.success }
+    }
+
+    var requiresXcodeSignIn: Bool {
+        !success && !cancelled && FailureClassifier.requiresXcodeSignIn(output)
     }
 
     var completionSummary: String {
@@ -103,22 +107,49 @@ struct BuildCoordinator: Sendable {
         }
         defer { lock.release() }
 
+        let profileRefresh = (project.platform == .ios || project.isIPA)
+            ? ProvisioningProfileService.Refresh(
+                directories: provisioningProfilesDirectories ?? ProvisioningProfileService.defaultDirectories
+            )
+            : nil
+        // The lock also protects recovery so GUI and Worker do not restore
+        // profiles that another Resign run is still using for renewal.
+        let recovery = profileRefresh?.finish(restoring: true)
+        if let recovery, !recovery.errors.isEmpty {
+            return BuildResult(success: false, output: recovery.log)
+        }
+        var result = await executeLocked(
+            request, profileRefresh: profileRefresh, initialOutput: recovery?.log ?? "", onProgress: onProgress
+        )
+        if let profileRefresh {
+            result.output += profileRefresh.finish(restoring: !result.success).log
+        }
+        return result
+    }
+
+    private func executeLocked(
+        _ request: BuildRequest,
+        profileRefresh: ProvisioningProfileService.Refresh?,
+        initialOutput: String,
+        onProgress: @escaping @Sendable (String) -> Void
+    ) async -> BuildResult {
+        let project = request.project
         if let validationError = XcodeToolchain.validate(xcodePath: request.settings.xcodePath) {
-            return BuildResult(success: false, output: validationError)
+            return BuildResult(success: false, output: initialOutput + validationError)
         }
         guard project.isIPA || !project.scheme.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return BuildResult(success: false, output: "错误：项目尚未选择 Scheme")
+            return BuildResult(success: false, output: initialOutput + "错误：项目尚未选择 Scheme")
         }
         guard FileManager.default.fileExists(atPath: project.projectPath) else {
-            return BuildResult(success: false, output: "错误：项目路径不存在：\(project.projectPath)")
+            return BuildResult(success: false, output: initialOutput + "错误：项目路径不存在：\(project.projectPath)")
         }
         guard request.ipaExportURL == nil || project.isIPA else {
-            return BuildResult(success: false, output: "仅 IPA 项目支持导出签名 IPA。")
+            return BuildResult(success: false, output: initialOutput + "仅 IPA 项目支持导出签名 IPA。")
         }
 
         let discovery = deviceDiscovery ?? DeviceService(runner: runner)
         let requestedDevices = request.deviceOverride ?? project.deviceUDIDs
-        var fullOutput = ""
+        var fullOutput = initialOutput
         let installsOnDevice = project.isIPA || project.platform == .ios
         let retry = request.retryPolicyOverride ?? RetryPolicy(settings: request.settings)
         var onlineTargets: [String] = []
@@ -205,29 +236,6 @@ struct BuildCoordinator: Sendable {
             return BuildResult(success: false, output: fullOutput + "\n错误：无法准备构建工作区：\(error.localizedDescription)")
         }
 
-        // 强制签名刷新：清空产物目录后，xcodebuild 必须重建 .app 并重跑
-        // 签名阶段（与全量构建的签名行为一致），编译产物仍然复用。
-        Self.clearProductsDirectory(workspace: workspace, configuration: project.configuration, platform: project.platform)
-
-        // 强制 profile 重新生成：xcodebuild 会复用存储里"仍然有效"的旧 profile，
-        // 即使项目已切换 Team 或设备注册已变化——那正是"装上不能用"的来源。
-        // 删除该 Bundle ID（含扩展）的旧 profile 后，-allowProvisioningUpdates
-        // 才会为当前团队 + 当前已注册设备生成新 profile（免费 = 创建 + 7 天）。
-        if project.platform == .ios {
-            let bundleID = cachedMetadata?.bundleIdentifier ?? Self.probableBundleIdentifier(project: project)
-            if let bundleID = bundleID, !bundleID.isEmpty {
-                let profileDirectories = provisioningProfilesDirectories
-                    ?? ProvisioningProfileService.defaultDirectories
-                let removed = (try? ProvisioningProfileService.deleteStoredProfiles(
-                    bundleID: bundleID,
-                    directories: profileDirectories
-                )) ?? 0
-                if removed > 0 {
-                    fullOutput += "已清除 \(removed) 个旧 provisioning profile（强制为当前团队与设备重新生成）\n"
-                }
-            }
-        }
-
         let executor = BuildExecutor(runner: runner, buildTimeout: TimeInterval(request.settings.normalized().buildTimeoutMinutes * 60))
         let baseArguments = BuildExecutor.baseArguments(for: project, derivedDataPath: workspace.path)
 
@@ -237,13 +245,33 @@ struct BuildCoordinator: Sendable {
         fullOutput += settingsStage.finish()
         if Task.isCancelled { return .cancelledResult(output: fullOutput) }
         if settingsResult.timedOut { return BuildResult(success: false, output: fullOutput + settingsResult.combined) }
-        let expectedProduct = ProductResolver.expectedProductPath(
-            fromBuildSettingsJSON: Data(settingsResult.stdout.utf8),
+        let expectedProduct = ProductResolver.select(
+            from: ProductResolver.candidates(fromBuildSettingsJSON: Data(settingsResult.stdout.utf8)),
             preferredNames: [project.scheme, project.projectName]
         )
         if settingsResult.exitCode != 0 {
             fullOutput += "=== BUILD SETTINGS ===\n\(settingsResult.combined)\n"
+            if FailureClassifier.requiresXcodeSignIn(settingsResult.combined) {
+                return BuildResult(success: false, output: fullOutput)
+            }
         }
+
+        if let profileRefresh,
+           let bundleID = expectedProduct?.bundleIdentifier ?? cachedMetadata?.bundleIdentifier
+                ?? Self.probableBundleIdentifier(project: project) {
+            do {
+                let staged = try profileRefresh.stage(bundleID: bundleID)
+                if staged > 0 {
+                    fullOutput += "已暂存 \(staged) 个旧描述文件，等待 Xcode 重新生成。\n"
+                }
+            } catch {
+                fullOutput += "错误：无法暂存旧描述文件，已停止续签：\(error.localizedDescription)\n"
+                return BuildResult(success: false, output: fullOutput)
+            }
+        }
+
+        // 强制重建 .app 并重跑签名阶段，编译产物仍然复用。
+        Self.clearProductsDirectory(workspace: workspace, configuration: project.configuration, platform: project.platform)
 
         var buildSucceeded = false
         var buildMode = decision.mode
@@ -271,7 +299,8 @@ struct BuildCoordinator: Sendable {
 
             // 增量工作区损坏（模块不兼容等特征错误）：转入独立的回退阶段，
             // 不消耗重试次数。确定性编译错误不会触发回退。
-            if reusedExistingWorkspace, Self.containsWorkspaceCorruptionMarkers(buildOutput) {
+            if reusedExistingWorkspace, Self.containsWorkspaceCorruptionMarkers(buildOutput),
+               !FailureClassifier.requiresXcodeSignIn(buildOutput) {
                 fallbackPending = true
                 break buildLoop
             }
@@ -317,8 +346,8 @@ struct BuildCoordinator: Sendable {
         }
 
         let appPath: String?
-        if let expectedProduct, FileManager.default.fileExists(atPath: expectedProduct) {
-            appPath = expectedProduct
+        if let expectedProduct, FileManager.default.fileExists(atPath: expectedProduct.path) {
+            appPath = expectedProduct.path
         } else {
             appPath = ProductResolver.mainApp(
                 in: Self.productsDirectory(

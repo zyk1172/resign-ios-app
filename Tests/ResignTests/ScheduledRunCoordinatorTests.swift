@@ -62,6 +62,51 @@ final class ScheduledRunCoordinatorTests: XCTestCase {
         )
     }
 
+    func testExpiredXcodeLoginNotifiesOnceBeforeRunningNextProject() async throws {
+        let xcode = directory.appendingPathComponent("Xcode.app", isDirectory: true)
+        let bin = xcode.appendingPathComponent("Contents/Developer/usr/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let executable = bin.appendingPathComponent("xcodebuild")
+        try Data("#!/bin/sh\n".utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let projectURL = directory.appendingPathComponent("Demo.xcodeproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
+        let projects = ["First", "Second"].map {
+            iOSProject(name: $0, projectPath: projectURL.path, scheme: $0, isEnabled: true)
+        }
+        var settings = AppSettings()
+        settings.xcodePath = xcode.path
+        settings.buildCooldownSeconds = 0
+        settings.preventSleep = false
+        let config = ConfigStore(directory: directory)
+        try config.saveSynchronously(PersistedState(projects: projects, settings: settings))
+
+        let device = iOSDevice(udid: "D1", name: "Test", osVersion: "18.0", connectionType: "USB", isAvailable: true)
+        var buildCoordinator = BuildCoordinator(runner: runner)
+        buildCoordinator.deviceDiscovery = FixedDeviceDiscovery(devices: [device])
+        buildCoordinator.buildLockPath = directory.appendingPathComponent("build.lock").path
+        buildCoordinator.derivedDataRoot = directory.appendingPathComponent("derived")
+        buildCoordinator.buildCacheDirectory = directory.appendingPathComponent("cache")
+        buildCoordinator.provisioningProfilesDirectories = [directory.appendingPathComponent("profiles")]
+
+        let signedOut = makeProcessResult(exitCode: 65, stderr: "error: No Accounts: Add a new account in Accounts settings.")
+        runner.enqueueVersion()
+        runner.enqueue(signedOut)
+        runner.enqueue(makeProcessResult(exitCode: 0)) // osascript
+        runner.enqueueVersion()
+        runner.enqueue(signedOut)
+
+        let code = await ScheduledRunCoordinator(
+            configDirectory: directory, runner: runner, buildCoordinator: buildCoordinator
+        ).run()
+
+        XCTAssertEqual(code, WorkerExitCode.executionFailed.rawValue)
+        XCTAssertEqual(runner.recordedCalls.map { URL(fileURLWithPath: $0.executable).lastPathComponent },
+                       ["xcodebuild", "xcodebuild", "osascript", "xcodebuild", "xcodebuild"])
+        XCTAssertTrue(runner.calls(to: "osascript").first?.arguments.last?.contains("重新登录") == true)
+        XCTAssertEqual(config.load().state.logs.map(\.status), [.failed, .failed])
+    }
+
     func testDisabledProjectIsNeverDue() async throws {
         let projectID = UUID()
         let config = """

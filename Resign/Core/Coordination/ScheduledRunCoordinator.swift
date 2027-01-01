@@ -18,6 +18,7 @@ enum WorkerExitCode: Int32 {
 struct ScheduledRunCoordinator: Sendable {
     let configDirectory: URL
     let runner: ProcessRunning
+    var buildCoordinator: BuildCoordinator? = nil
 
     func run(now: Date = Date()) async -> Int32 {
         AppPaths.cleanupLegacyTemporaryWorkspaces()
@@ -62,7 +63,7 @@ struct ScheduledRunCoordinator: Sendable {
         }
         Self.writeLog("[ResignWorker] 到期项目：\(due.map(\.name).joined(separator: "、"))")
 
-        let coordinator = BuildCoordinator(runner: runner)
+        let coordinator = buildCoordinator ?? BuildCoordinator(runner: runner)
 
         var activity: NSObjectProtocol?
         if settings.preventSleep {
@@ -77,6 +78,7 @@ struct ScheduledRunCoordinator: Sendable {
 
         var anyFailure = false
         var persistenceFailed = false
+        var sentSignInReminder = false
         for (index, project) in due.enumerated() {
             let startedAt = Date()
             Self.writeLog("[ResignWorker] 开始构建：\(project.name)")
@@ -117,24 +119,37 @@ struct ScheduledRunCoordinator: Sendable {
 
             if !result.success { anyFailure = true }
 
+            if settings.notifyOnComplete, result.requiresXcodeSignIn, !sentSignInReminder {
+                sentSignInReminder = await sendNotification(FailureClassifier.xcodeSignInMessage)
+            }
+
             if index < due.count - 1, settings.buildCooldownSeconds > 0 {
                 try? await Task.sleep(for: .seconds(settings.buildCooldownSeconds))
             }
         }
 
-        if settings.notifyOnComplete {
+        if settings.notifyOnComplete, !sentSignInReminder || persistenceFailed {
             let body = Self.notificationBody(
                 persistenceFailed: persistenceFailed,
                 executionFailed: anyFailure
             )
-            _ = await runner.run(
-                "/usr/bin/osascript",
-                arguments: ["-e", "display notification \"\(body)\" with title \"Resign\""]
-            )
+            _ = await sendNotification(body)
         }
 
         if persistenceFailed { return WorkerExitCode.persistenceFailed.rawValue }
         return anyFailure ? WorkerExitCode.executionFailed.rawValue : WorkerExitCode.ok.rawValue
+    }
+
+    private func sendNotification(_ body: String) async -> Bool {
+        let result = await runner.run(
+            "/usr/bin/osascript",
+            arguments: ["-e", "display notification \"\(body)\" with title \"Resign\""]
+        )
+        guard result.exitCode == 0 else {
+            Self.writeLog("[ResignWorker] 无法发送通知（退出码 \(result.exitCode)）")
+            return false
+        }
+        return true
     }
 
     private static func writeLog(_ message: String) {
